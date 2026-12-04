@@ -335,3 +335,53 @@ test('refresh returns false when ttl is zero or negative', function () {
 
     expect($result)->toBeFalse();
 });
+
+test('redis client prefixes apply consistently to lock scripts', function (string $prefix, int $seconds) {
+    $client = new Redis();
+    try {
+        $connected = $client->connect('127.0.0.1', 6379, 1.0);
+    } catch (RedisException) {
+        $connected = false;
+    }
+    if (! $connected) {
+        $this->markTestSkipped('A local Redis server is required.');
+    }
+    $client->setOption(Redis::OPT_PREFIX, $prefix);
+    $name = 'lock:test:' . bin2hex(random_bytes(16));
+
+    $redis = m::mock(RedisProxy::class);
+    $redis->shouldReceive('set')->andReturnUsing(fn (...$args) => $client->set(...$args));
+    $redis->shouldReceive('setNX')->andReturnUsing(fn (...$args) => $client->setNX(...$args));
+    $redis->shouldReceive('eval')->andReturnUsing(fn (...$args) => $client->eval(...$args));
+
+    $lock = new class($name, $seconds, 'owner123', $redis) extends RedisLock {
+        public function __construct(string $name, int $seconds, string $owner, $store)
+        {
+            $this->name = $name;
+            $this->seconds = $seconds;
+            $this->owner = $owner;
+            $this->store = $store;
+        }
+    };
+    $lockClass = $lock::class;
+    $other = new $lockClass($name, $seconds, 'other-owner', $redis);
+
+    try {
+        expect($lock->acquire())->toBeTrue();
+        expect($client->get($name))->toBe('owner123');
+        expect($other->refresh(120))->toBeFalse();
+        expect($other->release())->toBeFalse();
+        expect($client->get($name))->toBe('owner123');
+        expect($lock->refresh(120))->toBeTrue();
+        expect($client->ttl($name))->toBeGreaterThan(0);
+        expect($lock->release())->toBeTrue();
+        expect($client->get($name))->toBeFalse();
+    } finally {
+        $client->del($name);
+        $client->close();
+    }
+})->with([
+    ['', 60],
+    ['redis-prefix:', 60],
+    ['redis-prefix:', 0],
+]);
